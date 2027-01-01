@@ -1,0 +1,301 @@
+# Board: Waveshare ESP32-S3-ePaper-1.54G
+
+substitutions:
+  # Find both in Home Assistant: Developer Tools > States
+  tts_engine: tts.google_translate_en_com
+  speaker_entity: media_player.epaper_display_speaker
+
+esphome:
+  name: epaper-display
+  friendly_name: ePaper-Display
+
+esp32:
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+logger:
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_key1
+
+ota:
+  - platform: esphome
+
+network:
+  enable_ipv4: true
+
+wifi:
+  networks:
+    - ssid: !secret wifi_ssid
+      password: !secret wifi_password
+      priority: 10
+    - ssid: !secret wifi_2_ssid
+      password: !secret wifi_2_password
+      priority: 0
+  reboot_timeout: 0s
+  ap:
+    ssid: ePaper-Display Fallback Hotspot
+    password: !secret fallback_ap_password   # or paste your existing password here
+  use_address: 192.168.98.245
+
+captive_portal:
+
+# Holds the battery power latch on (needed when running from the battery)
+switch:
+  - platform: gpio
+    id: vbat_latch
+    pin: GPIO17
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: gpio
+    id: speaker_amp
+    pin:
+      number: GPIO46
+      ignore_strapping_warning: true
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: template
+    id: hourly_announce
+    name: "Hourly Announcements"
+    icon: mdi:bullhorn
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+# Audio codec power (LOW = on). Must come up before I2C: an unpowered codec
+# holds SCL low and takes down the whole bus, including the SHT45.
+power_supply:
+  - id: audio_power
+    pin:
+      number: GPIO42
+      inverted: true
+    enable_on_boot: true
+    keep_on_time: 0s
+
+# BOOT button: short press speaks right now, hold 1-5s toggles announcements
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    pin:
+      number: GPIO0
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      - min_length: 30ms
+        max_length: 900ms
+        then:
+          - script.execute: announce
+      - min_length: 1s
+        max_length: 5s
+        then:
+          - switch.toggle: hourly_announce
+          - script.execute:
+              id: say
+              text: !lambda |-
+                return id(hourly_announce).state ? std::string("Hourly announcements on.")
+                                                 : std::string("Hourly announcements off.");
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: America/Chicago
+    on_time:
+      # On the hour, 9:00 AM through 9:00 PM
+      - seconds: 0
+        minutes: 0
+        hours: 9-21
+        then:
+          - if:
+              condition:
+                switch.is_on: hourly_announce
+              then:
+                - script.execute: announce
+
+script:
+  - id: announce
+    then:
+      - script.execute:
+          id: say
+          text: !lambda |-
+            auto now = id(ha_time).now();
+            if (!now.is_valid()) return std::string("The time is not set yet.");
+            const int h12 = now.hour % 12 == 0 ? 12 : now.hour % 12;
+            const char *ampm = now.hour < 12 ? "AM" : "PM";
+            char t[32];
+            if (now.minute == 0) {
+              snprintf(t, sizeof(t), "%d %s", h12, ampm);
+            } else {
+              snprintf(t, sizeof(t), "%d:%02d %s", h12, now.minute, ampm);
+            }
+            char msg[128];
+            const float c = id(temp_c).state;
+            if (std::isnan(c)) {
+              snprintf(msg, sizeof(msg), "It's %s. The temperature is unavailable.", t);
+            } else {
+              const int f = (int) lroundf(c * 1.8f + 32.0f);
+              snprintf(msg, sizeof(msg), "It's %s. The temperature is %s%d degrees.",
+                       t, f < 0 ? "minus " : "", abs(f));
+            }
+            return std::string(msg);
+  - id: say
+    mode: queued
+    parameters:
+      text: string
+    then:
+      - homeassistant.action:
+          action: tts.speak
+          data:
+            entity_id: ${tts_engine}
+            media_player_entity_id: ${speaker_entity}
+            message: !lambda "return text;"
+
+i2s_audio:
+  - id: i2s_bus
+    i2s_mclk_pin: GPIO14
+    i2s_bclk_pin: GPIO15
+    i2s_lrclk_pin: GPIO38
+
+audio_dac:
+  - platform: es8311
+    id: codec
+    bits_per_sample: 16bit
+    sample_rate: 16000
+
+speaker:
+  - platform: i2s_audio
+    id: board_speaker
+    i2s_audio_id: i2s_bus
+    i2s_dout_pin:
+      number: GPIO45
+      ignore_strapping_warning: true
+    dac_type: external
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+    audio_dac: codec
+
+media_player:
+  - platform: speaker
+    id: player
+    name: "Speaker"
+    volume_initial: 0.7
+    announcement_pipeline:
+      speaker: board_speaker
+      format: FLAC
+      sample_rate: 16000
+      num_channels: 1
+
+i2c:
+  sda: GPIO47
+  scl: GPIO48
+  scan: true                 # lists detected addresses in the boot log
+
+spi:
+  - id: spi_1
+    clk_pin: GPIO12
+    mosi_pin: GPIO13
+
+sensor:
+  - platform: sht4x          # external SHT45 on the header
+    address: 0x44            # some variants use 0x45 or 0x46
+    precision: High
+    heater_max_duty: 0.0     # heater off, it would skew readings
+    update_interval: 60s
+    temperature:
+      id: temp_c
+      name: "Temperature"
+      # filters:
+      #   - offset: -1.5     # calibrate in C against a known-good thermometer
+    humidity:
+      id: rh
+      name: "Humidity"
+      # Humidity is published after temperature, so both are fresh here
+      on_value:
+        - if:
+            condition:
+              # Redraw on a change of 0.2F or 2% RH, and at least every 12 hours
+              lambda: |-
+                static float last_f = NAN;
+                static float last_rh = NAN;
+                static uint32_t last_ms = 0;
+                const float c = id(temp_c).state;
+                if (std::isnan(x) || std::isnan(c)) return false;
+                const float f = c * 1.8f + 32.0f;
+                const uint32_t now = millis();
+                if (std::isnan(last_f) || std::fabs(f - last_f) >= 0.2f ||
+                    std::fabs(x - last_rh) >= 2.0f ||
+                    now - last_ms >= 43200000UL) {
+                  last_f = f;
+                  last_rh = x;
+                  last_ms = now;
+                  return true;
+                }
+                return false;
+            then:
+              - component.update: epd
+
+text_sensor:
+  - platform: wifi_info
+    ssid:
+      name: "Connected SSID"
+      id: connected_ssid
+
+font:
+  - file: "gfonts://Roboto@700"
+    id: font_temp
+    size: 54
+    glyphs: "0123456789.-°CF"
+  - file: "gfonts://Roboto@700"
+    id: font_rh
+    size: 40
+    glyphs: "0123456789-% RH"
+
+display:
+  - platform: epaper_spi
+    id: epd
+    spi_id: spi_1
+    model: Waveshare-1.54in-G
+    cs_pin: GPIO11
+    dc_pin: GPIO10
+    reset_pin: GPIO9
+    busy_pin:
+      number: GPIO8
+      inverted: true         # LOW = busy
+    enable_pin:
+      number: GPIO6
+      inverted: true         # LOW = panel powered
+    update_interval: never   # redraws are triggered by the sensor above
+    lambda: |-
+      const auto RED = Color(255, 0, 0);
+      const auto BLACK = Color(0, 0, 0);
+      it.fill(Color(255, 255, 255));
+
+      const float c = id(temp_c).state;
+      if (std::isnan(c)) {
+        it.print(100, 100, id(font_temp), RED, TextAlign::CENTER, "--");
+        return;
+      }
+      const float f = c * 1.8f + 32.0f;
+
+      it.printf(100, 36, id(font_temp), RED, TextAlign::CENTER, "%.1f°F", f);
+      it.printf(100, 96, id(font_temp), RED, TextAlign::CENTER, "%.1f°C", c);
+      it.filled_rectangle(20, 131, 160, 3, BLACK);
+
+      const float h = id(rh).state;
+      if (std::isnan(h)) {
+        it.print(100, 166, id(font_rh), BLACK, TextAlign::CENTER, "--% RH");
+      } else {
+        it.printf(100, 166, id(font_rh), BLACK, TextAlign::CENTER, "%.0f%% RH", h);
+      }

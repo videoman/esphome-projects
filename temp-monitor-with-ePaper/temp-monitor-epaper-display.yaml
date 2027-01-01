@@ -1,13 +1,13 @@
 # Board: Waveshare ESP32-S3-ePaper-1.54G
 
-substitutions:
-  # Find both in Home Assistant: Developer Tools > States
-  tts_engine: tts.google_translate_en_com
-  speaker_entity: media_player.epaper_display_speaker
-
 esphome:
   name: epaper-display
   friendly_name: ePaper-Display
+  on_boot:
+    priority: -100
+    then:
+      - pcf85063.read_time:
+          id: rtc_time
 
 esp32:
   variant: esp32s3
@@ -101,16 +101,26 @@ binary_sensor:
         max_length: 5s
         then:
           - switch.toggle: hourly_announce
-          - script.execute:
-              id: say
-              text: !lambda |-
-                return id(hourly_announce).state ? std::string("Hourly announcements on.")
-                                                 : std::string("Hourly announcements off.");
+          - lambda: |-
+              id(player).play_file(id(hourly_announce).state ? id(v_on) : id(v_off), true, false);
 
+# Clock: set from HA or the internet, whichever answers, and kept by the onboard RTC
 time:
-  - platform: homeassistant
-    id: ha_time
+  - platform: pcf85063
+    id: rtc_time
     timezone: America/Chicago
+    update_interval: never
+  - platform: homeassistant
+    timezone: America/Chicago
+    on_time_sync:
+      - pcf85063.write_time:
+          id: rtc_time
+  - platform: sntp
+    id: clock_time
+    timezone: America/Chicago
+    on_time_sync:
+      - pcf85063.write_time:
+          id: rtc_time
     on_time:
       # On the hour, 9:00 AM through 9:00 PM
       - seconds: 0
@@ -123,43 +133,61 @@ time:
               then:
                 - script.execute: announce
 
+# Speaks from clips stored in the firmware, so it works without Home Assistant
 script:
   - id: announce
     then:
-      - script.execute:
-          id: say
-          text: !lambda |-
-            auto now = id(ha_time).now();
-            if (!now.is_valid()) return std::string("The time is not set yet.");
-            const int h12 = now.hour % 12 == 0 ? 12 : now.hour % 12;
-            const char *ampm = now.hour < 12 ? "AM" : "PM";
-            char t[32];
-            if (now.minute == 0) {
-              snprintf(t, sizeof(t), "%d %s", h12, ampm);
-            } else {
-              snprintf(t, sizeof(t), "%d:%02d %s", h12, now.minute, ampm);
+      - lambda: |-
+          static const audio::AudioFile *const HOURS[] = {
+              id(v_h1), id(v_h2), id(v_h3), id(v_h4), id(v_h5), id(v_h6),
+              id(v_h7), id(v_h8), id(v_h9), id(v_h10), id(v_h11), id(v_h12)};
+          static const audio::AudioFile *const OH_MINUTES[] = {
+              id(v_oh1), id(v_oh2), id(v_oh3), id(v_oh4), id(v_oh5),
+              id(v_oh6), id(v_oh7), id(v_oh8), id(v_oh9)};
+          static const audio::AudioFile *const NUMBERS[] = {
+              id(v_n0), id(v_n1), id(v_n2), id(v_n3), id(v_n4), id(v_n5), id(v_n6), id(v_n7), id(v_n8), id(v_n9),
+              id(v_n10), id(v_n11), id(v_n12), id(v_n13), id(v_n14), id(v_n15), id(v_n16), id(v_n17), id(v_n18), id(v_n19),
+              id(v_n20), id(v_n21), id(v_n22), id(v_n23), id(v_n24), id(v_n25), id(v_n26), id(v_n27), id(v_n28), id(v_n29),
+              id(v_n30), id(v_n31), id(v_n32), id(v_n33), id(v_n34), id(v_n35), id(v_n36), id(v_n37), id(v_n38), id(v_n39),
+              id(v_n40), id(v_n41), id(v_n42), id(v_n43), id(v_n44), id(v_n45), id(v_n46), id(v_n47), id(v_n48), id(v_n49),
+              id(v_n50), id(v_n51), id(v_n52), id(v_n53), id(v_n54), id(v_n55), id(v_n56), id(v_n57), id(v_n58), id(v_n59),
+              id(v_n60), id(v_n61), id(v_n62), id(v_n63), id(v_n64), id(v_n65), id(v_n66), id(v_n67), id(v_n68), id(v_n69),
+              id(v_n70), id(v_n71), id(v_n72), id(v_n73), id(v_n74), id(v_n75), id(v_n76), id(v_n77), id(v_n78), id(v_n79),
+              id(v_n80), id(v_n81), id(v_n82), id(v_n83), id(v_n84), id(v_n85), id(v_n86), id(v_n87), id(v_n88), id(v_n89),
+              id(v_n90), id(v_n91), id(v_n92), id(v_n93), id(v_n94), id(v_n95), id(v_n96), id(v_n97), id(v_n98), id(v_n99),
+              id(v_n100), id(v_n101), id(v_n102), id(v_n103), id(v_n104), id(v_n105), id(v_n106), id(v_n107), id(v_n108), id(v_n109),
+              id(v_n110), id(v_n111), id(v_n112), id(v_n113), id(v_n114), id(v_n115), id(v_n116), id(v_n117), id(v_n118), id(v_n119),
+              id(v_n120)};
+
+          bool first = true;
+          auto say = [&](const audio::AudioFile *clip) {
+            id(player).play_file(clip, true, !first);  // the first clip interrupts, the rest queue
+            first = false;
+          };
+
+          auto now = id(clock_time).now();
+          if (now.is_valid()) {
+            say(HOURS[(now.hour + 11) % 12]);
+            if (now.minute >= 10) {
+              say(NUMBERS[now.minute]);
+            } else if (now.minute > 0) {
+              say(OH_MINUTES[now.minute - 1]);
             }
-            char msg[128];
-            const float c = id(temp_c).state;
-            if (std::isnan(c)) {
-              snprintf(msg, sizeof(msg), "It's %s. The temperature is unavailable.", t);
-            } else {
-              const int f = (int) lroundf(c * 1.8f + 32.0f);
-              snprintf(msg, sizeof(msg), "It's %s. The temperature is %s%d degrees.",
-                       t, f < 0 ? "minus " : "", abs(f));
-            }
-            return std::string(msg);
-  - id: say
-    mode: queued
-    parameters:
-      text: string
-    then:
-      - homeassistant.action:
-          action: tts.speak
-          data:
-            entity_id: ${tts_engine}
-            media_player_entity_id: ${speaker_entity}
-            message: !lambda "return text;"
+            say(now.hour < 12 ? id(v_am) : id(v_pm));
+          } else {
+            say(id(v_notime));
+          }
+
+          const float c = id(temp_c).state;
+          if (std::isnan(c)) {
+            say(id(v_notemp));
+            return;
+          }
+          const int f = (int) lroundf(c * 1.8f + 32.0f);
+          say(id(v_temp));
+          if (f < 0) say(id(v_minus));
+          say(NUMBERS[std::min(std::abs(f), 120)]);
+          say(id(v_deg));
 
 i2s_audio:
   - id: i2s_bus
@@ -191,6 +219,7 @@ media_player:
     id: player
     name: "Speaker"
     volume_initial: 0.7
+    files: !include voice/files.yaml
     announcement_pipeline:
       speaker: board_speaker
       format: FLAC
