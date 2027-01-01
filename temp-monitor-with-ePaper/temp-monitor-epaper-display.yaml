@@ -1,13 +1,23 @@
 # Board: Waveshare ESP32-S3-ePaper-1.54G
 
+substitutions:
+  # Find both in Home Assistant: Developer Tools > States
+  tts_engine: tts.google_translate_en_com
+  speaker_entity: media_player.epaper_display_speaker
+
 esphome:
   name: epaper-display
   friendly_name: ePaper-Display
 
 esp32:
   variant: esp32s3
+  flash_size: 8MB
   framework:
     type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
 
 logger:
 
@@ -45,6 +55,147 @@ switch:
     pin: GPIO17
     restore_mode: ALWAYS_ON
     internal: true
+  - platform: gpio
+    id: speaker_amp
+    pin:
+      number: GPIO46
+      ignore_strapping_warning: true
+    restore_mode: ALWAYS_ON
+    internal: true
+  - platform: template
+    id: hourly_announce
+    name: "Hourly Announcements"
+    icon: mdi:bullhorn
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+
+# Audio codec power (LOW = on). Must come up before I2C: an unpowered codec
+# holds SCL low and takes down the whole bus, including the SHT45.
+power_supply:
+  - id: audio_power
+    pin:
+      number: GPIO42
+      inverted: true
+    enable_on_boot: true
+    keep_on_time: 0s
+
+# BOOT button: short press speaks right now, hold 1-5s toggles announcements
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    pin:
+      number: GPIO0
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      - min_length: 30ms
+        max_length: 900ms
+        then:
+          - script.execute: announce
+      - min_length: 1s
+        max_length: 5s
+        then:
+          - switch.toggle: hourly_announce
+          - script.execute:
+              id: say
+              text: !lambda |-
+                return id(hourly_announce).state ? std::string("Hourly announcements on.")
+                                                 : std::string("Hourly announcements off.");
+
+time:
+  - platform: homeassistant
+    id: ha_time
+    timezone: America/Chicago
+    on_time:
+      # On the hour, 9:00 AM through 9:00 PM
+      - seconds: 0
+        minutes: 0
+        hours: 9-21
+        then:
+          - if:
+              condition:
+                switch.is_on: hourly_announce
+              then:
+                - script.execute: announce
+
+script:
+  - id: announce
+    then:
+      - script.execute:
+          id: say
+          text: !lambda |-
+            auto now = id(ha_time).now();
+            if (!now.is_valid()) return std::string("The time is not set yet.");
+            const int h12 = now.hour % 12 == 0 ? 12 : now.hour % 12;
+            const char *ampm = now.hour < 12 ? "AM" : "PM";
+            char t[32];
+            if (now.minute == 0) {
+              snprintf(t, sizeof(t), "%d %s", h12, ampm);
+            } else {
+              snprintf(t, sizeof(t), "%d:%02d %s", h12, now.minute, ampm);
+            }
+            char msg[128];
+            const float c = id(temp_c).state;
+            if (std::isnan(c)) {
+              snprintf(msg, sizeof(msg), "It's %s. The temperature is unavailable.", t);
+            } else {
+              const int f = (int) lroundf(c * 1.8f + 32.0f);
+              snprintf(msg, sizeof(msg), "It's %s. The temperature is %s%d degrees.",
+                       t, f < 0 ? "minus " : "", abs(f));
+            }
+            return std::string(msg);
+  - id: say
+    mode: queued
+    parameters:
+      text: string
+    then:
+      - homeassistant.action:
+          action: tts.speak
+          data:
+            entity_id: ${tts_engine}
+            media_player_entity_id: ${speaker_entity}
+            message: !lambda "return text;"
+
+i2s_audio:
+  - id: i2s_bus
+    i2s_mclk_pin: GPIO14
+    i2s_bclk_pin: GPIO15
+    i2s_lrclk_pin: GPIO38
+
+audio_dac:
+  - platform: es8311
+    id: codec
+    bits_per_sample: 16bit
+    sample_rate: 16000
+
+speaker:
+  - platform: i2s_audio
+    id: board_speaker
+    i2s_audio_id: i2s_bus
+    i2s_dout_pin:
+      number: GPIO45
+      ignore_strapping_warning: true
+    dac_type: external
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+    audio_dac: codec
+
+media_player:
+  - platform: speaker
+    id: player
+    name: "Speaker"
+    volume_initial: 0.7
+    announcement_pipeline:
+      speaker: board_speaker
+      format: FLAC
+      sample_rate: 16000
+      num_channels: 1
 
 i2c:
   sda: GPIO47
