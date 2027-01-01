@@ -1,330 +1,545 @@
-# Board: Waveshare ESP32-S3-ePaper-1.54G
+# GPIO Pin Definitions
+substitutions:
+  door_relay_pin: "GPIO16"
+  buzzer_relay_pin: "GPIO17"
+  door_open_sensor_pin: "GPIO4"
+  door_closed_sensor_pin: "GPIO5"
+  status_led_pin: "GPIO23"
+  auto_close_timer_minutes: "10"      # Default for the HA slider (first boot only)
+  auto_close_enabled_value: "true"    # Auto-close state applied at EVERY boot
 
 esphome:
-  name: epaper-display
-  friendly_name: ePaper-Display
+  name: garagedoorcontroller
+  friendly_name: GarageDoorController
   on_boot:
     priority: -100
     then:
-      - pcf85063.read_time:
-          id: rtc_time
+      # Debug: shows what the reed switches read at boot
+      - logger.log:
+          format: "Boot sensors -> open: %s, closed: %s, cover pos: %.1f"
+          args:
+            - 'id(door_open_sensor).state ? "ON" : "OFF"'
+            - 'id(door_closed_sensor).state ? "ON" : "OFF"'
+            - 'id(garage_door_cover).position'
+      - if:
+          condition:
+            and:
+              - binary_sensor.is_on: door_open_sensor
+              - lambda: 'return id(auto_close_enabled);'
+          then:
+            - script.execute: start_auto_close_timer
 
 esp32:
-  variant: esp32s3
-  flash_size: 8MB
+  board: esp32dev
   framework:
     type: esp-idf
 
-psram:
-  mode: octal
-  speed: 80MHz
-
+# Enable logging
 logger:
 
+# Enable Home Assistant API
 api:
-  reboot_timeout: 0s
   encryption:
     key: !secret api_key1
 
 ota:
   - platform: esphome
-
-network:
-  enable_ipv4: true
+    # Encrypted OTA using the same key as the API (inherited from
+    # api: encryption: key). Replaces the old OTA password.
+    encryption: {}
 
 wifi:
   networks:
-    - ssid: !secret wifi_ssid
-      password: !secret wifi_password
-      priority: 10
-    - ssid: !secret wifi_2_ssid
-      password: !secret wifi_2_password
-      priority: 0
-  reboot_timeout: 0s
+  - ssid: !secret wifi_ssid
+    password: !secret wifi_password
+  - ssid: !secret 2_wifi_ssid
+    password: !secret 2_wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
-    ssid: ePaper-Display Fallback Hotspot
-    password: !secret fallback_ap_password   # or paste your existing password here
-  use_address: 192.168.98.245
+    ssid: !secret wifi_local_ssid
+    password: !secret wifi_local_password
 
 captive_portal:
 
-# Holds the battery power latch on (needed when running from the battery)
-switch:
-  - platform: gpio
-    id: vbat_latch
-    pin: GPIO17
-    restore_mode: ALWAYS_ON
-    internal: true
-  - platform: gpio
-    id: speaker_amp
-    pin:
-      number: GPIO46
-      ignore_strapping_warning: true
-    restore_mode: ALWAYS_ON
-    internal: true
+web_server:
+  port: 80
+  # Disable the web UI's /update firmware upload. It's plaintext and has no
+  # auth, so anyone on the LAN could flash this device. Use encrypted OTA
+  # (esphome run) instead. The captive portal still allows recovery uploads
+  # on the fallback AP.
+  ota: false
+  # Login for the web UI (and its REST/event endpoints). Digest auth
+  # doesn't send the password in cleartext like basic auth does.
+  auth:
+    type: digest
+    username: !secret web_username
+    password: !secret web_password
+
+# Auto-close state
+globals:
+  # Not restored: auto-close always comes back ON after a reboot or power
+  # loss, so the door is never left open without a timer. The HA switch
+  # still works normally until the next boot.
+  - id: auto_close_enabled
+    type: bool
+    restore_value: false
+    initial_value: $auto_close_enabled_value
+  - id: countdown_seconds
+    type: int
+    restore_value: false
+    initial_value: '0'
+  # True while the auto-close warning beeps are running (cover shows Closing)
+  - id: auto_close_warning_active
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+
+# Auto-close timeout, adjustable from Home Assistant
+number:
   - platform: template
-    id: hourly_announce
-    name: "Hourly Announcements"
-    icon: mdi:bullhorn
+    name: "Garage Door Auto-Close Minutes"
+    id: auto_close_minutes
+    icon: "mdi:timer-cog-outline"
     optimistic: true
-    restore_mode: RESTORE_DEFAULT_OFF
+    restore_value: true
+    initial_value: ${auto_close_timer_minutes}
+    min_value: 1
+    max_value: 30
+    step: 1
+    mode: slider
+    unit_of_measurement: "min"
+    entity_category: config
 
-# Audio codec power (LOW = on). Must come up before I2C: an unpowered codec
-# holds SCL low and takes down the whole bus, including the SHT45.
-power_supply:
-  - id: audio_power
-    pin:
-      number: GPIO42
-      inverted: true
-    enable_on_boot: true
-    keep_on_time: 0s
-
-# BOOT button: short press speaks right now, hold 1-5s toggles announcements
 binary_sensor:
+  # Reed switch for door open position
   - platform: gpio
-    id: boot_button
     pin:
-      number: GPIO0
-      inverted: true
+      number: $door_open_sensor_pin
       mode:
         input: true
         pullup: true
-      ignore_strapping_warning: true
+      inverted: true
+    name: "Garage Door Open Sensor"
+    id: door_open_sensor
+    device_class: garage_door
     filters:
-      - delayed_on_off: 20ms
-    on_click:
-      - min_length: 30ms
-        max_length: 900ms
-        then:
-          - script.execute: announce
-      - min_length: 1s
-        max_length: 5s
-        then:
-          - switch.toggle: hourly_announce
-          - lambda: |-
-              id(player).play_file(id(hourly_announce).state ? id(v_on) : id(v_off), true, false);
+      - delayed_on_off: 100ms
+    on_release:
+      - logger.log: "Open sensor -> OFF (door left fully-open position)"
+      # Door left the fully-open position - stop auto-close timer
+      - script.execute: stop_auto_close_timer
+      - cover.template.publish:
+          id: garage_door_cover
+          current_operation: CLOSING
+      - script.execute: travel_watchdog
+    on_press:
+      - logger.log: "Open sensor -> ON (door fully open)"
+      - script.stop: travel_watchdog
+      - cover.template.publish:
+          id: garage_door_cover
+          state: OPEN
+          current_operation: IDLE
+      # Door opened - start auto-close timer if enabled
+      - if:
+          condition:
+            lambda: 'return id(auto_close_enabled);'
+          then:
+            - script.execute: start_auto_close_timer
 
-# Clock: set from HA or the internet, whichever answers, and kept by the onboard RTC
-time:
-  - platform: pcf85063
-    id: rtc_time
-    timezone: America/Chicago
-    update_interval: never
-  - platform: homeassistant
-    timezone: America/Chicago
-    on_time_sync:
-      - pcf85063.write_time:
-          id: rtc_time
-  - platform: sntp
-    id: clock_time
-    timezone: America/Chicago
-    on_time_sync:
-      - pcf85063.write_time:
-          id: rtc_time
-    on_time:
-      # On the hour, 9:00 AM through 9:00 PM
-      - seconds: 0
-        minutes: 0
-        hours: 9-21
-        then:
-          - if:
-              condition:
-                switch.is_on: hourly_announce
-              then:
-                - script.execute: announce
+  # Reed switch for door closed position
+  - platform: gpio
+    pin:
+      number: $door_closed_sensor_pin
+      mode:
+        input: true
+        pullup: true
+      # Contact closes when the magnet is present (same as the open switch):
+      # magnet -> pin pulled LOW -> inverted -> ON (door closed).
+      # A broken wire floats HIGH -> OFF, so a fault never reads as "closed".
+      inverted: true
+    name: "Garage Door Closed Sensor"
+    id: door_closed_sensor
+    # No device_class here: garage_door shows ON as "Open" in HA, and this
+    # sensor is ON when the door is CLOSED. Plain ON/OFF avoids the confusion.
+    icon: "mdi:garage-variant-lock"
+    filters:
+      - delayed_on_off: 100ms
+    on_press:
+      - logger.log: "Closed sensor -> ON (door fully closed)"
+      - script.stop: travel_watchdog
+      - cover.template.publish:
+          id: garage_door_cover
+          state: CLOSED
+          current_operation: IDLE
+    on_release:
+      - logger.log: "Closed sensor -> OFF (door left fully-closed position)"
+      - cover.template.publish:
+          id: garage_door_cover
+          current_operation: OPENING
+      - script.execute: travel_watchdog
 
-# Speaks from clips stored in the firmware, so it works without Home Assistant
+switch:
+  # Main garage door relay (momentary)
+  - platform: gpio
+    pin: $door_relay_pin
+    name: "Garage Door Relay"
+    id: garage_door_relay
+    icon: "mdi:garage"
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - delay: 500ms
+      - switch.turn_off: garage_door_relay
+
+  # Buzzer relay (momentary - short pulse so back-to-back beeps don't collide)
+  - platform: gpio
+    pin: $buzzer_relay_pin
+    name: "Garage Door Buzzer"
+    id: garage_door_buzzer
+    icon: "mdi:bell-ring"
+    restore_mode: ALWAYS_OFF
+    on_turn_on:
+      - delay: 300ms
+      - switch.turn_off: garage_door_buzzer
+
+  # Auto-close enable/disable switch
+  - platform: template
+    name: "Garage Door Auto-Close"
+    id: auto_close_switch
+    icon: "mdi:timer-outline"
+    # IMPORTANT: template switches default to ALWAYS_OFF, which runs
+    # turn_off_action at boot and forces auto_close_enabled to false.
+    # DISABLED leaves the boot state to the auto_close_enabled global.
+    restore_mode: DISABLED
+    lambda: |-
+      return id(auto_close_enabled);
+    turn_on_action:
+      - globals.set:
+          id: auto_close_enabled
+          value: 'true'
+      - if:
+          condition:
+            binary_sensor.is_on: door_open_sensor
+          then:
+            - script.execute: start_auto_close_timer
+    turn_off_action:
+      # FIX: was $auto_close_enabled_value ("true"), which re-enabled auto-close
+      - globals.set:
+          id: auto_close_enabled
+          value: 'false'
+      - script.execute: stop_auto_close_timer
+
+# Template cover for garage door
+cover:
+  - platform: template
+    name: "Garage Door"
+    id: garage_door_cover
+    device_class: garage
+    on_opened:
+      - logger.log: "Cover is Open!"
+      - component.update: door_state_text
+    on_closed:
+      - logger.log: "Cover is Closed!"
+      - component.update: door_state_text
+    on_opening:
+      - logger.log: "Cover is Opening"
+      - component.update: door_state_text
+    on_closing:
+      - logger.log: "Cover is Closing"
+      - component.update: door_state_text
+    on_idle:
+      - component.update: door_state_text
+
+    # Manual open from HA: 5 warning beeps, then pulse the relay
+    # Runs unless the door is already fully open. If the closed sensor reads
+    # ON, opening is still allowed, so a stuck open sensor can't block it.
+    open_action:
+      - logger.log:
+          format: "Open requested: open_sensor=%s closed_sensor=%s"
+          args:
+            - 'id(door_open_sensor).state ? "ON" : "OFF"'
+            - 'id(door_closed_sensor).state ? "ON" : "OFF"'
+      - if:
+          condition:
+            or:
+              - binary_sensor.is_off: door_open_sensor
+              - binary_sensor.is_on: door_closed_sensor
+          then:
+            - repeat:
+                count: 5
+                then:
+                  - switch.turn_on: garage_door_buzzer
+                  - delay: 600ms
+            - switch.turn_on: garage_door_relay
+          else:
+            - logger.log:
+                level: WARN
+                format: "Open ignored: door already reads fully open"
+            # Clears a "Closing" left by a close command this one interrupted
+            - cover.template.publish:
+                id: garage_door_cover
+                current_operation: IDLE
+
+    # Manual close from HA: 7 beeps, pause, 3 beeps, then pulse the relay.
+    # Runs unless the door is already fully closed. If the open sensor reads
+    # ON, closing is still allowed, so a stuck closed sensor can't block it.
+    close_action:
+      - logger.log:
+          format: "Close requested: open_sensor=%s closed_sensor=%s"
+          args:
+            - 'id(door_open_sensor).state ? "ON" : "OFF"'
+            - 'id(door_closed_sensor).state ? "ON" : "OFF"'
+      - if:
+          condition:
+            or:
+              - binary_sensor.is_off: door_closed_sensor
+              - binary_sensor.is_on: door_open_sensor
+          else:
+            - logger.log:
+                level: WARN
+                format: "Close ignored: door already reads fully closed"
+          then:
+            # Cancel any pending auto-close so it can't fire mid-manual-close
+            - script.execute: stop_auto_close_timer
+            # Show "Closing" right away, during the warning beeps
+            - cover.template.publish:
+                id: garage_door_cover
+                current_operation: CLOSING
+            - script.stop: travel_watchdog
+            - repeat:
+                count: 7
+                then:
+                  - switch.turn_on: garage_door_buzzer
+                  - delay: 600ms
+            - delay: 1500ms
+            - repeat:
+                count: 3
+                then:
+                  - switch.turn_on: garage_door_buzzer
+                  - delay: 600ms
+            - switch.turn_on: garage_door_relay
+            # Reset "Closing" if the door never leaves the open sensor
+            - script.execute: travel_watchdog
+
+    # Pressing Stop also cancels a close that's still in its warning beeps
+    # (ESPHome stops the running close_action). The relay is only pulsed if
+    # the door is actually between the switches. At fully open/closed a pulse
+    # would START the door moving instead of stopping it.
+    stop_action:
+      - logger.log: "Stop requested"
+      - if:
+          condition:
+            and:
+              - binary_sensor.is_off: door_open_sensor
+              - binary_sensor.is_off: door_closed_sensor
+          then:
+            - switch.turn_on: garage_door_relay
+          else:
+            - logger.log: "Stop: door is at a limit switch - not pulsing relay"
+      - script.stop: travel_watchdog
+      - cover.template.publish:
+          id: garage_door_cover
+          current_operation: IDLE
+
+    # Determine current state based on reed switches.
+    # Returns {} (no change) when mid-travel, or when both sensors read ON
+    # (impossible - indicates a wiring/sensor fault, logged once).
+    lambda: |-
+      static bool fault_logged = false;
+      bool o = id(door_open_sensor).state;
+      bool c = id(door_closed_sensor).state;
+      if (o && c) {
+        if (!fault_logged) {
+          ESP_LOGW("garage", "Both reed switches read ON - check closed/open sensor wiring and 'inverted' settings");
+          fault_logged = true;
+        }
+        return {};
+      }
+      fault_logged = false;
+      if (o) return COVER_OPEN;
+      if (c) return COVER_CLOSED;
+      return {};
+
+    # Optimistic mode disabled since we have position feedback
+    optimistic: false
+
+# Auto-close timer scripts
 script:
-  - id: announce
+  - id: start_auto_close_timer
     then:
-      - lambda: |-
-          static const audio::AudioFile *const HOURS[] = {
-              id(v_h1), id(v_h2), id(v_h3), id(v_h4), id(v_h5), id(v_h6),
-              id(v_h7), id(v_h8), id(v_h9), id(v_h10), id(v_h11), id(v_h12)};
-          static const audio::AudioFile *const OH_MINUTES[] = {
-              id(v_oh1), id(v_oh2), id(v_oh3), id(v_oh4), id(v_oh5),
-              id(v_oh6), id(v_oh7), id(v_oh8), id(v_oh9)};
-          static const audio::AudioFile *const NUMBERS[] = {
-              id(v_n0), id(v_n1), id(v_n2), id(v_n3), id(v_n4), id(v_n5), id(v_n6), id(v_n7), id(v_n8), id(v_n9),
-              id(v_n10), id(v_n11), id(v_n12), id(v_n13), id(v_n14), id(v_n15), id(v_n16), id(v_n17), id(v_n18), id(v_n19),
-              id(v_n20), id(v_n21), id(v_n22), id(v_n23), id(v_n24), id(v_n25), id(v_n26), id(v_n27), id(v_n28), id(v_n29),
-              id(v_n30), id(v_n31), id(v_n32), id(v_n33), id(v_n34), id(v_n35), id(v_n36), id(v_n37), id(v_n38), id(v_n39),
-              id(v_n40), id(v_n41), id(v_n42), id(v_n43), id(v_n44), id(v_n45), id(v_n46), id(v_n47), id(v_n48), id(v_n49),
-              id(v_n50), id(v_n51), id(v_n52), id(v_n53), id(v_n54), id(v_n55), id(v_n56), id(v_n57), id(v_n58), id(v_n59),
-              id(v_n60), id(v_n61), id(v_n62), id(v_n63), id(v_n64), id(v_n65), id(v_n66), id(v_n67), id(v_n68), id(v_n69),
-              id(v_n70), id(v_n71), id(v_n72), id(v_n73), id(v_n74), id(v_n75), id(v_n76), id(v_n77), id(v_n78), id(v_n79),
-              id(v_n80), id(v_n81), id(v_n82), id(v_n83), id(v_n84), id(v_n85), id(v_n86), id(v_n87), id(v_n88), id(v_n89),
-              id(v_n90), id(v_n91), id(v_n92), id(v_n93), id(v_n94), id(v_n95), id(v_n96), id(v_n97), id(v_n98), id(v_n99),
-              id(v_n100), id(v_n101), id(v_n102), id(v_n103), id(v_n104), id(v_n105), id(v_n106), id(v_n107), id(v_n108), id(v_n109),
-              id(v_n110), id(v_n111), id(v_n112), id(v_n113), id(v_n114), id(v_n115), id(v_n116), id(v_n117), id(v_n118), id(v_n119),
-              id(v_n120)};
+      - if:
+          condition:
+            lambda: 'return id(auto_close_enabled);'
+          then:
+            # Stop any existing timer first, then restart
+            - script.stop: auto_close_countdown
+            - script.stop: countdown_updater
+            - script.execute: auto_close_countdown
+            - script.execute: countdown_updater
 
-          bool first = true;
-          auto say = [&](const audio::AudioFile *clip) {
-            id(player).play_file(clip, true, !first);  // the first clip interrupts, the rest queue
-            first = false;
-          };
+  # Owns the whole auto-close sequence (wait, warning, relay) so that
+  # script.stop cancels it at ANY point, including during the beeps.
+  - id: auto_close_countdown
+    then:
+      - globals.set:
+          id: countdown_seconds
+          value: !lambda 'return (int) id(auto_close_minutes).state * 60;'
+      - delay: !lambda 'return (uint32_t) id(auto_close_minutes).state * 60 * 1000;'
+      - if:
+          condition:
+            and:
+              - binary_sensor.is_on: door_open_sensor
+              - lambda: 'return id(auto_close_enabled);'
+          then:
+            - logger.log: "Auto-close: warning"
+            - globals.set:
+                id: auto_close_warning_active
+                value: 'true'
+            - cover.template.publish:
+                id: garage_door_cover
+                current_operation: CLOSING
+            - repeat:
+                count: 7
+                then:
+                  - switch.turn_on: garage_door_buzzer
+                  - delay: 600ms
+            - delay: 1500ms
+            - repeat:
+                count: 3
+                then:
+                  - switch.turn_on: garage_door_buzzer
+                  - delay: 600ms
+            # Last chance to abort - re-check right before firing the relay
+            - if:
+                condition:
+                  and:
+                    - binary_sensor.is_on: door_open_sensor
+                    - lambda: 'return id(auto_close_enabled);'
+                then:
+                  - logger.log: "Auto-close: closing door"
+                  - switch.turn_on: garage_door_relay
+                  - script.execute: travel_watchdog
+                else:
+                  - cover.template.publish:
+                      id: garage_door_cover
+                      current_operation: IDLE
+            - globals.set:
+                id: auto_close_warning_active
+                value: 'false'
+      # Clear countdown when done
+      - globals.set:
+          id: countdown_seconds
+          value: '0'
 
-          auto now = id(clock_time).now();
-          if (now.is_valid()) {
-            say(HOURS[(now.hour + 11) % 12]);
-            if (now.minute >= 10) {
-              say(NUMBERS[now.minute]);
-            } else if (now.minute > 0) {
-              say(OH_MINUTES[now.minute - 1]);
-            }
-            say(now.hour < 12 ? id(v_am) : id(v_pm));
-          } else {
-            say(id(v_notime));
-          }
+  - id: countdown_updater
+    then:
+      - while:
+          condition:
+            lambda: 'return id(countdown_seconds) > 0;'
+          then:
+            - delay: 1s
+            - globals.set:
+                id: countdown_seconds
+                value: !lambda 'return id(countdown_seconds) - 1;'
 
-          const float c = id(temp_c).state;
-          if (std::isnan(c)) {
-            say(id(v_notemp));
-            return;
-          }
-          const int f = (int) lroundf(c * 1.8f + 32.0f);
-          say(id(v_temp));
-          if (f < 0) say(id(v_minus));
-          say(NUMBERS[std::min(std::abs(f), 120)]);
-          say(id(v_deg));
+  # Resets a stuck OPENING/CLOSING state if no reed switch changes within
+  # 30s: the door stopped between the switches (wall-button stop, safety
+  # reverse), or never moved after the relay pulsed. Otherwise HA greys out
+  # the button for that direction. Restarted on every sensor release,
+  # stopped when a sensor is reached.
+  - id: travel_watchdog
+    mode: restart
+    then:
+      - delay: 30s
+      - if:
+          condition:
+            lambda: 'return id(garage_door_cover).current_operation != COVER_OPERATION_IDLE;'
+          then:
+            - logger.log:
+                level: WARN
+                format: "No reed switch change for 30s - setting operation to IDLE"
+            - cover.template.publish:
+                id: garage_door_cover
+                current_operation: IDLE
 
-i2s_audio:
-  - id: i2s_bus
-    i2s_mclk_pin: GPIO14
-    i2s_bclk_pin: GPIO15
-    i2s_lrclk_pin: GPIO38
+  - id: stop_auto_close_timer
+    then:
+      - script.stop: auto_close_countdown
+      - script.stop: countdown_updater
+      - globals.set:
+          id: countdown_seconds
+          value: '0'
+      # If auto-close was cancelled mid-warning, clear its "Closing"
+      - if:
+          condition:
+            lambda: 'return id(auto_close_warning_active);'
+          then:
+            - globals.set:
+                id: auto_close_warning_active
+                value: 'false'
+            - cover.template.publish:
+                id: garage_door_cover
+                current_operation: IDLE
 
-audio_dac:
-  - platform: es8311
-    id: codec
-    bits_per_sample: 16bit
-    sample_rate: 16000
-
-speaker:
-  - platform: i2s_audio
-    id: board_speaker
-    i2s_audio_id: i2s_bus
-    i2s_dout_pin:
-      number: GPIO45
-      ignore_strapping_warning: true
-    dac_type: external
-    sample_rate: 16000
-    bits_per_sample: 16bit
-    channel: left
-    audio_dac: codec
-
-media_player:
-  - platform: speaker
-    id: player
-    name: "Speaker"
-    volume_initial: 0.7
-    files: !include voice/files.yaml
-    announcement_pipeline:
-      speaker: board_speaker
-      format: FLAC
-      sample_rate: 16000
-      num_channels: 1
-
-i2c:
-  sda: GPIO47
-  scl: GPIO48
-  scan: true                 # lists detected addresses in the boot log
-
-spi:
-  - id: spi_1
-    clk_pin: GPIO12
-    mosi_pin: GPIO13
-
-sensor:
-  - platform: sht4x          # external SHT45 on the header
-    address: 0x44            # some variants use 0x45 or 0x46
-    precision: High
-    heater_max_duty: 0.0     # heater off, it would skew readings
-    update_interval: 60s
-    temperature:
-      id: temp_c
-      name: "Temperature"
-      # filters:
-      #   - offset: -1.5     # calibrate in C against a known-good thermometer
-    humidity:
-      id: rh
-      name: "Humidity"
-      # Humidity is published after temperature, so both are fresh here
-      on_value:
-        - if:
-            condition:
-              # Redraw on a change of 0.2F or 2% RH, and at least every 12 hours
-              lambda: |-
-                static float last_f = NAN;
-                static float last_rh = NAN;
-                static uint32_t last_ms = 0;
-                const float c = id(temp_c).state;
-                if (std::isnan(x) || std::isnan(c)) return false;
-                const float f = c * 1.8f + 32.0f;
-                const uint32_t now = millis();
-                if (std::isnan(last_f) || std::fabs(f - last_f) >= 0.2f ||
-                    std::fabs(x - last_rh) >= 2.0f ||
-                    now - last_ms >= 43200000UL) {
-                  last_f = f;
-                  last_rh = x;
-                  last_ms = now;
-                  return true;
-                }
-                return false;
-            then:
-              - component.update: epd
+# Status LED (optional)
+status_led:
+  pin: $status_led_pin
 
 text_sensor:
-  - platform: wifi_info
-    ssid:
-      name: "Connected SSID"
-      id: connected_ssid
-
-font:
-  - file: "gfonts://Roboto@700"
-    id: font_temp
-    size: 54
-    glyphs: "0123456789.-°CF"
-  - file: "gfonts://Roboto@700"
-    id: font_rh
-    size: 40
-    glyphs: "0123456789-% RH"
-
-display:
-  - platform: epaper_spi
-    id: epd
-    spi_id: spi_1
-    model: Waveshare-1.54in-G
-    cs_pin: GPIO11
-    dc_pin: GPIO10
-    reset_pin: GPIO9
-    busy_pin:
-      number: GPIO8
-      inverted: true         # LOW = busy
-    enable_pin:
-      number: GPIO6
-      inverted: true         # LOW = panel powered
-    update_interval: never   # redraws are triggered by the sensor above
+  # Full door state, including movement. The ESP web UI only shows the cover
+  # as OPEN/CLOSED, so this is the one to watch there. Updated by the
+  # cover's state triggers, not polled.
+  - platform: template
+    name: "Garage Door State"
+    id: door_state_text
+    icon: "mdi:garage-alert"
+    update_interval: never
     lambda: |-
-      const auto RED = Color(255, 0, 0);
-      const auto BLACK = Color(0, 0, 0);
-      it.fill(Color(255, 255, 255));
+      auto op = id(garage_door_cover).current_operation;
+      if (op == COVER_OPERATION_OPENING) return {"Opening"};
+      if (op == COVER_OPERATION_CLOSING) return {"Closing"};
+      bool o = id(door_open_sensor).state;
+      bool c = id(door_closed_sensor).state;
+      if (o && c) return {"Sensor fault"};
+      if (o) return {"Open"};
+      if (c) return {"Closed"};
+      return {"Stopped"};
 
-      const float c = id(temp_c).state;
-      if (std::isnan(c)) {
-        it.print(100, 100, id(font_temp), RED, TextAlign::CENTER, "--");
-        return;
+  # Formatted countdown display (minutes:seconds)
+  - platform: template
+    name: "Garage Door Countdown Display"
+    id: countdown_display
+    icon: "mdi:clock-outline"
+    lambda: |-
+      int total_seconds = id(countdown_seconds);
+      if (total_seconds <= 0) {
+        return {"--:--"};
       }
-      const float f = c * 1.8f + 32.0f;
+      char buffer[12];
+      snprintf(buffer, sizeof(buffer), "%d:%02d", total_seconds / 60, total_seconds % 60);
+      return {buffer};
+    update_interval: 1s
 
-      it.printf(100, 36, id(font_temp), RED, TextAlign::CENTER, "%.1f°F", f);
-      it.printf(100, 96, id(font_temp), RED, TextAlign::CENTER, "%.1f°C", c);
-      it.filled_rectangle(20, 131, 160, 3, BLACK);
+# Sensors for diagnostics and countdown
+sensor:
+  - platform: wifi_signal
+    name: "Garage Door WiFi Signal"
+    update_interval: 60s
 
-      const float h = id(rh).state;
-      if (std::isnan(h)) {
-        it.print(100, 166, id(font_rh), BLACK, TextAlign::CENTER, "--% RH");
-      } else {
-        it.printf(100, 166, id(font_rh), BLACK, TextAlign::CENTER, "%.0f%% RH", h);
-      }
+  - platform: uptime
+    name: "Garage Door Uptime"
+
+  # Auto-close countdown timer
+  - platform: template
+    name: "Garage Door Auto-Close Countdown"
+    id: auto_close_countdown_sensor
+    icon: "mdi:timer-outline"
+    unit_of_measurement: "s"
+    lambda: 'return id(countdown_seconds);'
+    update_interval: 1s
+    filters:
+      - lambda: |-
+          if (x <= 0) {
+            return {};  // Return empty when countdown is 0 or negative
+          }
+          return x;
